@@ -14,23 +14,43 @@ public struct UpdateConfiguration: Sendable {
     public struct WebChannel: Sendable {
         public var manifestURL: URL
         /// The Ed25519 public key, 32 raw bytes, that signed the manifest.
+        /// Still checked so that an app built before the ML-DSA-65 key
+        /// existed keeps accepting manifests; a later release, once every
+        /// supported app verifies ML-DSA-65, drops this field and the
+        /// requirement to publish an Ed25519 signature at all.
         public var publicKey: Data
+        /// The ML-DSA-65 public key, 1952 raw bytes (FIPS 204), checked when
+        /// the server also publishes a `.sig.mldsa65` signature. Needs
+        /// CryptoKit's ML-DSA-65 support (macOS 26+); on an older system
+        /// only the Ed25519 signature is checked, same as before this key
+        /// existed.
+        public var mldsa65PublicKey: Data?
         /// Where versions live. Defaults to Application Support.
         public var directory: URL?
 
-        public init(manifestURL: URL, publicKey: Data, directory: URL? = nil) {
+        public init(manifestURL: URL, publicKey: Data, mldsa65PublicKey: Data? = nil, directory: URL? = nil) {
             self.manifestURL = manifestURL
             self.publicKey = publicKey
+            self.mldsa65PublicKey = mldsa65PublicKey
             self.directory = directory
         }
 
-        /// - Parameter publicKey: base64 of the 32 raw key bytes, as printed
-        ///   by `swift Tools/sash-web-release.swift keygen`.
-        public init(manifestURL: URL, publicKey: String, directory: URL? = nil) {
+        /// - Parameter publicKey: base64 of the 32 raw Ed25519 key bytes, as
+        ///   printed by `swift Tools/sash-web-release.swift keygen`.
+        /// - Parameter mldsa65PublicKey: base64 of the 1952 raw ML-DSA-65 key
+        ///   bytes, as printed by
+        ///   `swift Tools/sash-web-release.swift keygen-mldsa65`.
+        public init(manifestURL: URL, publicKey: String, mldsa65PublicKey: String? = nil, directory: URL? = nil) {
             guard let data = Data(base64Encoded: publicKey), data.count == 32 else {
                 preconditionFailure("Sash: web update public key must be 32 bytes, base64")
             }
-            self.init(manifestURL: manifestURL, publicKey: data, directory: directory)
+            let mldsaData = mldsa65PublicKey.map { s in
+                guard let d = Data(base64Encoded: s), d.count == 1952 else {
+                    preconditionFailure("Sash: ML-DSA-65 public key must be 1952 bytes, base64")
+                }
+                return d
+            }
+            self.init(manifestURL: manifestURL, publicKey: data, mldsa65PublicKey: mldsaData, directory: directory)
         }
     }
 
