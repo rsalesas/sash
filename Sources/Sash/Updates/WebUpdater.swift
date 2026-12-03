@@ -3,12 +3,12 @@ import Foundation
 
 /// The web-layer channel.
 ///
-/// A manifest lists files with hashes and is signed with Ed25519; the key is
-/// in the app, so a CDN or a network path cannot substitute a page. Files
-/// land in a versioned directory, the overlay switches to it, and a hidden
-/// probe session must reach `sash.ready()` before anyone sees it. If the
-/// probe fails, the previous layer comes back and the version is remembered
-/// as bad.
+/// A manifest lists files with hashes and is signed with Ed25519, and, once a
+/// server publishes one, with ML-DSA-65 too; the keys are in the app, so a
+/// CDN or a network path cannot substitute a page. Files land in a versioned
+/// directory, the overlay switches to it, and a hidden probe session must
+/// reach `sash.ready()` before anyone sees it. If the probe fails, the
+/// previous layer comes back and the version is remembered as bad.
 public struct WebManifest: Codable, Sendable, Equatable {
     public struct File: Codable, Sendable, Equatable {
         public var path: String
@@ -127,7 +127,12 @@ final class WebUpdater {
         let manifestData = try await WebUpdater.fetch(channel.manifestURL)
         let sigURL = channel.manifestURL.appendingPathExtension("sig")
         let sigData = try await WebUpdater.fetch(sigURL)
-        try verify(manifestData, signature: sigData)
+        // The ML-DSA-65 signature is optional while servers transition: an
+        // older server, or one that hasn't published it yet, 404s here and
+        // verification falls back to the Ed25519 signature above.
+        let mldsaSigURL = sigURL.appendingPathExtension("mldsa65")
+        let mldsaSigData = try? await WebUpdater.fetch(mldsaSigURL)
+        try verify(manifestData, ed25519Signature: sigData, mldsa65Signature: mldsaSigData)
         let manifest: WebManifest
         do { manifest = try JSONDecoder.sash.decode(WebManifest.self, from: manifestData) }
         catch { throw UpdateError.badManifest(String(describing: error)) }
@@ -142,10 +147,30 @@ final class WebUpdater {
         return WebUpdate(manifest: manifest, manifestData: manifestData, manifestURL: channel.manifestURL)
     }
 
-    func verify(_ data: Data, signature: Data) throws {
-        let raw = Data(base64Encoded: String(decoding: signature, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? signature
+    /// Accepts either signature: a server mid-transition may only publish
+    /// Ed25519, and an app built before the ML-DSA-65 key existed only has
+    /// that one to check. Once every supported app verifies ML-DSA-65, a
+    /// later release drops the Ed25519 branch and the key that goes with it.
+    func verify(_ data: Data, ed25519Signature: Data, mldsa65Signature: Data?) throws {
+        if let mldsa65Signature, let mldsaKey = channel.mldsa65PublicKey, #available(macOS 26, *),
+           WebUpdater.verifyMLDSA65(data, signature: WebUpdater.decodeSignature(mldsa65Signature), publicKey: mldsaKey) {
+            return
+        }
+        let raw = WebUpdater.decodeSignature(ed25519Signature)
         guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: channel.publicKey),
               key.isValidSignature(raw, for: data) else { throw UpdateError.badSignature }
+    }
+
+    /// Signature files hold base64 text; a raw signature (as produced by an
+    /// older or hand-rolled signer) is accepted as-is.
+    private static func decodeSignature(_ data: Data) -> Data {
+        Data(base64Encoded: String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) ?? data
+    }
+
+    @available(macOS 26, *)
+    private static func verifyMLDSA65(_ data: Data, signature: Data, publicKey: Data) -> Bool {
+        guard let key = try? MLDSA65.PublicKey(rawRepresentation: publicKey) else { return false }
+        return key.isValidSignature(signature, for: data)
     }
 
     // MARK: Install
